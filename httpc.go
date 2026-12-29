@@ -345,27 +345,21 @@ func (r *Request) setBody(req *http.Request) (err error) {
 	if contentLength > 0 {
 		req.ContentLength = int64(contentLength)
 
-		// If a delay was requested, assign a delayed reader
-		if r.delay > 0 {
-			dr := newDelayedReader(bytes.NewBuffer(bodyBytes), r.delay)
-
+		// Reuse the encoded bytes, but keep the read position and delay local
+		// to each body. A previous reader may still be in use during a redirect.
+		if delay := r.delay; delay > 0 {
 			req.GetBody = func() (io.ReadCloser, error) {
-				snapshot := newDelayedReader(bytes.NewReader(bodyBytes), r.delay)
-				return io.NopCloser(snapshot), nil
+				return &delayReader{reader: *bytes.NewReader(bodyBytes), delay: delay}, nil
 			}
-			req.Body = io.NopCloser(dr)
-			return nil
+		} else {
+			req.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+			}
 		}
-
-		buf := bytes.NewReader(bodyBytes)
-
-		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
-		}
-		req.Body = io.NopCloser(buf)
+		req.Body, err = req.GetBody()
 	}
 
-	return nil
+	return err
 }
 
 // RunWithContext executes a request using a specific context
@@ -595,23 +589,20 @@ func (r *Request) setRetryHandling() (func(resp *http.Response, err error) bool,
 }
 
 type delayReader struct {
-	reader     io.Reader
-	wasDelayed bool
-	delay      time.Duration
-}
-
-func newDelayedReader(reader io.Reader, delay time.Duration) *delayReader {
-	return &delayReader{reader: reader, delay: delay}
+	reader bytes.Reader
+	delay  time.Duration
 }
 
 func (a *delayReader) Read(p []byte) (int, error) {
-	if !a.wasDelayed {
+	if a.delay > 0 {
 		time.Sleep(a.delay)
-		a.wasDelayed = true
+		a.delay = 0
 	}
 
 	return a.reader.Read(p)
 }
+
+func (*delayReader) Close() error { return nil }
 
 func isAnyOf(val int, ref []int) bool {
 	for _, v := range ref {
