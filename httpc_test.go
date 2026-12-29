@@ -18,6 +18,7 @@ import (
 	"path"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
@@ -317,6 +318,71 @@ func TestRetriesErrorFn(t *testing.T) {
 	}
 	if len(retryErrs) != len(intervals) {
 		t.Fatalf("unexpected number of retry event handler errors (want %d, have %d)", len(intervals), len(retryErrs))
+	}
+}
+
+func TestGetBodyReplaysIndependently(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const payload = "replay me"
+				r := New(http.MethodPost, httpsEndpoint).Body([]byte(payload)).Delay(delay)
+				req := new(http.Request)
+				if err := r.setBody(req); err != nil {
+					t.Fatal(err)
+				}
+				defer req.Body.Close()
+				r.Delay(0) // Changes to the builder must not affect this request.
+
+				if _, err := io.ReadFull(req.Body, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+				first, err := req.GetBody()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer first.Close()
+				second, err := req.GetBody()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer second.Close()
+				for _, replay := range []io.Reader{first, second} {
+					start := time.Now()
+					data, err := io.ReadAll(replay)
+					if err != nil || string(data) != payload {
+						t.Fatalf("replay: got %q, %v", data, err)
+					}
+					if elapsed := time.Since(start); elapsed != delay {
+						t.Fatalf("replay delay: got %v, want %v", elapsed, delay)
+					}
+				}
+				if data, err := io.ReadAll(req.Body); err != nil || string(data) != payload[1:] {
+					t.Fatalf("original body: got %q, %v", data, err)
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkGetBody(b *testing.B) {
+	for _, delay := range []time.Duration{0, time.Second} {
+		b.Run(delay.String(), func(b *testing.B) {
+			req := new(http.Request)
+			r := New(http.MethodPost, httpsEndpoint).Body(make([]byte, 4096)).Delay(delay)
+			if err := r.setBody(req); err != nil {
+				b.Fatal(err)
+			}
+			defer req.Body.Close()
+			b.ReportAllocs()
+			for b.Loop() {
+				body, err := req.GetBody()
+				if err != nil {
+					b.Fatal(err)
+				}
+				body.Close()
+			}
+		})
 	}
 }
 
